@@ -3,6 +3,7 @@
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 SENTENCE = (
@@ -26,8 +27,42 @@ def main() -> None:
         else os.environ.get("OUTPUT_PATH", "/output/entry.txt")
     )
     path = Path(output_path)
+    if path.is_dir():
+        raise IsADirectoryError(f"output path is a directory: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(SENTENCE + "\n", encoding="utf-8")
+
+    # Write to a temporary file in the same directory, flush it to disk,
+    # then atomically rename it over the destination. A crash mid-write
+    # can therefore never leave a truncated entry file behind: readers
+    # either see the previous complete file or the new complete one.
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=".entry-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8", newline="\n") as tmp:
+            tmp.write(SENTENCE + "\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        # Never leave the partial temporary file behind on failure.
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+    # Best-effort fsync of the directory so the rename itself is durable.
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
 
 
 if __name__ == "__main__":
